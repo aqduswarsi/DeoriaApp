@@ -1,5 +1,11 @@
+import { useStockNotice } from '../../components/StockNotice'
+import OutOfStock from '../../components/OutOfStock'
+import PackBadge from '../../components/PackBadge'
+import { packLabel } from '../../lib/pack'
+import Bag from '../(tabs)/bag'
 import React, { useState, useEffect, useRef } from 'react'
 import {
+  Alert,
   View,
   Text,
   Image,
@@ -13,7 +19,7 @@ import {
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Stack, useRouter, useLocalSearchParams } from 'expo-router'
 import { Ionicons } from '@expo/vector-icons'
-import AsyncStorage from '@react-native-async-storage/async-storage'
+import { addItemToCart, readCart } from '../../lib/cart'
 
 const { width } = Dimensions.get('window')
 
@@ -27,7 +33,6 @@ const PRODUCT_IMG_PATH = `${BASE_URL}/admin/products/images/`
 // ===== CART STORAGE =====
 // Same key and shape as the category page:
 // { [productId]: { id, name, image, categoryName, price, mrp, qty } }
-const CART_KEY = 'cart'
 
 // ===== THEME COLORS =====
 // Clean white UI, yellow is used only for buttons and highlights
@@ -61,6 +66,7 @@ const formatDetail = (p) => {
     description: (p.description || '').trim(),
     categoryId: p.category_id,
     categoryName: p.category_name || '',
+    packSize: packLabel(p),
     stock: Number(p.stock) || 0,
     images: [PRODUCT_IMG_PATH + p.image],
     price: hasDiscount ? sell : mrp,
@@ -79,40 +85,12 @@ const formatSimilar = (p) => {
     id: p.id,
     name: (p.product_name || '').trim(),
     categoryName: p.category_name || '',
+    packSize: packLabel(p),
     stock: Number(p.stock) || 0,
     price: hasDiscount ? sell : mrp,
     mrp: hasDiscount ? mrp : 0,
     image: PRODUCT_IMG_PATH + p.image,
   }
-}
-
-// Reads the cart from AsyncStorage (returns {} if empty or on error)
-const readCart = async () => {
-  try {
-    const saved = await AsyncStorage.getItem(CART_KEY)
-    return saved ? JSON.parse(saved) : {}
-  } catch (e) {
-    return {}
-  }
-}
-
-// Adds `addQty` of a product to the saved cart (total qty never goes above `limit`)
-// item: { id, name, image, categoryName, price, mrp }  -> price = selling price (number), mrp = "₹100" text or ''
-const addItemToCart = async (item, addQty, limit) => {
-  const cart = await readCart()
-  const existing = cart[item.id]
-  const newQty = Math.min(limit, (existing ? existing.qty : 0) + addQty)
-  cart[item.id] = {
-    id: item.id,
-    name: item.name,
-    image: item.image,
-    categoryName: item.categoryName,
-    price: item.price,
-    mrp: item.mrp,
-    qty: newQty,
-  }
-  await AsyncStorage.setItem(CART_KEY, JSON.stringify(cart))
-  return newQty
 }
 
 // Static trust badges shown under the price (edit the text as needed)
@@ -124,10 +102,12 @@ const TRUST_ITEMS = [
 
 const ProductDetails = () => {
   const router = useRouter()
+  const { checkQuantity, cartLimit } = useStockNotice()
   const insets = useSafeAreaInsets()
   const params = useLocalSearchParams() // product id coming from Home
   const id = Array.isArray(params.id) ? params.id[0] : params.id
 
+  const [buyItem, setBuyItem] = useState(null)
   const [product, setProduct] = useState(null)
   const [loading, setLoading] = useState(true)
   const [errorMsg, setErrorMsg] = useState('')
@@ -151,8 +131,18 @@ const ProductDetails = () => {
       const res = await fetch(`${PRODUCT_DETAIL_API}?id=${id}`)
       const json = await res.json()
       if (json?.success && json.data) {
-        setProduct(formatDetail(json.data))
+        const detail = formatDetail(json.data)
+        setProduct(detail)
+        const requested = Number(params.quickQty)
+        const quick = Number.isInteger(requested) && requested > 0
+        const available = Math.min(MAX_QTY, detail.stock)
         setQty(1)
+        if (quick && requested <= available) {
+          setQty(requested)
+          setBuyItem({ ...cartProduct(detail), qty: requested })
+        } else if (quick) {
+          checkQuantity(detail, requested)
+        }
         setActiveImg(0)
         setExpanded(false)
       } else {
@@ -224,19 +214,22 @@ const ProductDetails = () => {
     setActiveImg(Math.round(e.nativeEvent.contentOffset.x / width))
   }
 
+  const cartProduct = (product) => ({
+    id: product.id,
+    name: product.name,
+    image: product.images[0],
+    categoryName: product.categoryName,
+    packSize: product.packSize,
+    price: product.price,
+    mrp: product.mrp > 0 ? `₹${product.mrp}` : '',
+  })
+
   // Save this product (with the selected quantity) to AsyncStorage
   const handleAdd = async () => {
     try {
       const limit = Math.max(1, Math.min(MAX_QTY, product.stock))
       const newQty = await addItemToCart(
-        {
-          id: product.id,
-          name: product.name,
-          image: product.images[0],
-          categoryName: product.categoryName,
-          price: product.price,
-          mrp: product.mrp > 0 ? `₹${product.mrp}` : '',
-        },
+        cartProduct(product),
         qty,
         limit
       )
@@ -245,7 +238,8 @@ const ProductDetails = () => {
       clearTimeout(addTimer.current)
       addTimer.current = setTimeout(() => setAdded(false), 1500)
     } catch (e) {
-      // storage error: nothing is saved, button stays normal
+      if (e.code === 'CART_LIMIT') cartLimit(product, e)
+      else Alert.alert('Cart', 'Could not add this product.')
     }
   }
 
@@ -260,6 +254,7 @@ const ProductDetails = () => {
           name: s.name,
           image: s.image,
           categoryName: s.categoryName,
+          packSize: s.packSize,
           price: s.price,
           mrp: s.mrp > 0 ? `₹${s.mrp}` : '',
         },
@@ -270,9 +265,12 @@ const ProductDetails = () => {
       clearTimeout(similarTimer.current)
       similarTimer.current = setTimeout(() => setAddedSimilarId(null), 1200)
     } catch (e) {
-      // ignore storage errors
+      if (e.code === 'CART_LIMIT') cartLimit(s, e)
+      else Alert.alert('Cart', 'Could not add this product.')
     }
   }
+
+  if (buyItem) return <Bag buyItem={buyItem} onCancel={() => params.quickQty && router.canGoBack() ? router.back() : setBuyItem(null)} />
 
   /* ---------- Loading / Error ---------- */
   if (loading) {
@@ -315,11 +313,7 @@ const ProductDetails = () => {
   // Stock status colors / text / bar width
   const stockColor = outOfStock ? RED : lowStock ? ORANGE : GREEN
   const stockBg = outOfStock ? RED_SOFT : lowStock ? ORANGE_SOFT : GREEN_SOFT
-  const stockText = outOfStock
-    ? 'Out of stock'
-    : lowStock
-    ? `Hurry! Only ${product.stock} left`
-    : `${product.stock} left in stock`
+  const stockText = outOfStock ? 'Out of stock' : lowStock ? 'Only a few left' : 'In stock'
   const stockPercent = outOfStock
     ? 0
     : Math.min(100, Math.max(6, (product.stock / STOCK_BAR_MAX) * 100))
@@ -417,6 +411,7 @@ const ProductDetails = () => {
           ) : null}
 
           <Text style={styles.name}>{product.name}</Text>
+          <PackBadge label={product.packSize} />
 
           {/* Price */}
           <View style={styles.priceCard}>
@@ -509,7 +504,7 @@ const ProductDetails = () => {
           <View style={styles.detailsBox}>
             {[
               { k: 'Category', v: product.categoryName || '-' },
-              { k: 'Availability', v: outOfStock ? 'Out of stock' : `${product.stock} left` },
+              { k: 'Availability', v: outOfStock ? 'Out of stock' : 'In stock' },
             ].map((d, i, arr) => (
               <View
                 key={d.k}
@@ -552,28 +547,28 @@ const ProductDetails = () => {
                   <Image source={{ uri: s.image }} style={styles.similarImage} resizeMode="contain" />
                 </View>
                 <Text style={styles.similarName} numberOfLines={1}>{s.name}</Text>
-                <Text style={styles.similarQty} numberOfLines={1}>{s.categoryName}</Text>
+                <PackBadge label={s.packSize} />
                 <View style={styles.similarPriceRow}>
-                  <View>
-                    <Text style={styles.similarPrice}>₹{s.price}</Text>
+                  <View style={{ flex: 1, marginRight: 3 }}>
+                    <Text numberOfLines={1} adjustsFontSizeToFit style={styles.similarPrice}>₹{s.price}</Text>
                     {s.mrp > 0 && <Text style={styles.similarMrp}>₹{s.mrp}</Text>}
                   </View>
-                  <TouchableOpacity
-                    style={[
-                      styles.similarAdd,
-                      addedSimilarId === s.id && { backgroundColor: GREEN },
-                      s.stock <= 0 && { backgroundColor: '#E5E5E5' },
-                    ]}
-                    activeOpacity={0.8}
-                    onPress={() => handleAddSimilar(s)}
-                    disabled={s.stock <= 0}
-                  >
-                    {addedSimilarId === s.id ? (
-                      <Ionicons name="checkmark" size={20} color="#FFFFFF" />
-                    ) : (
-                      <Text style={styles.similarAddText}>+</Text>
-                    )}
-                  </TouchableOpacity>
+                  {s.stock <= 0 ? <OutOfStock inline /> : (
+                    <TouchableOpacity
+                      style={[
+                        styles.similarAdd,
+                        addedSimilarId === s.id && { backgroundColor: GREEN },
+                      ]}
+                      activeOpacity={0.8}
+                      onPress={() => handleAddSimilar(s)}
+                    >
+                      {addedSimilarId === s.id ? (
+                        <Ionicons name="checkmark" size={20} color="#FFFFFF" />
+                      ) : (
+                        <Text style={styles.similarAddText}>+</Text>
+                      )}
+                    </TouchableOpacity>
+                  )}
                 </View>
               </TouchableOpacity>
             ))}
@@ -597,13 +592,16 @@ const ProductDetails = () => {
             <TouchableOpacity
               style={styles.stepBtn}
               disabled={outOfStock}
-              onPress={() => setQty((q) => Math.min(maxQty, q + 1))}
+              onPress={() => { if (checkQuantity(product, qty + 1)) setQty(q => Math.min(maxQty, q + 1)) }}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             >
               <Ionicons name="add" size={22} color={ON_PRIMARY} />
             </TouchableOpacity>
           </View>
 
+          <Text style={styles.addBtnText}>₹{total}</Text>
+        </View>
+        <View style={[styles.bottomInner, { paddingTop: 0, gap: 10 }]}>
           <TouchableOpacity
             style={[styles.addBtn, added && styles.addBtnDone, outOfStock && styles.addBtnDisabled]}
             onPress={handleAdd}
@@ -612,19 +610,28 @@ const ProductDetails = () => {
           >
             <Ionicons
               name={added ? 'checkmark-circle' : 'cart-outline'}
-              size={24}
+              size={19}
               color={added ? '#FFFFFF' : outOfStock ? '#8A8A8A' : ON_PRIMARY}
             />
             <Text
+              adjustsFontSizeToFit numberOfLines={1}
               style={[
-                styles.addBtnText,
+                styles.addBtnText, { fontSize: 14, flexShrink: 1 },
                 added && { color: '#FFFFFF' },
                 outOfStock && { color: '#8A8A8A' },
               ]}
             >
-              {outOfStock ? 'OUT OF STOCK' : added ? 'ADDED TO CART' : `ADD  •  ₹${total}`}
+              {outOfStock ? 'OUT OF STOCK' : added ? 'Added' : 'Add to Cart'}
             </Text>
           </TouchableOpacity>
+          {!outOfStock && (
+            <TouchableOpacity
+              style={[styles.addBtn, styles.addBtnDone]}
+              onPress={() => setBuyItem({ ...cartProduct(product), qty })}
+            >
+              <Text style={[styles.addBtnText, { color: '#fff', fontSize: 15, marginLeft: 0 }]}>Buy Now</Text>
+            </TouchableOpacity>
+          )}
         </View>
       </SafeAreaView>
     </View>
@@ -1039,12 +1046,6 @@ const styles = StyleSheet.create({
     fontWeight: '900',
     color: '#111',
     marginTop: 10,
-  },
-  similarQty: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: GREY_TEXT,
-    marginTop: 2,
   },
   similarPriceRow: {
     flexDirection: 'row',

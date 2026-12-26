@@ -1,14 +1,15 @@
 {
   "expo": {
-    "name": "DeoriaApp",
+    "name": "Mili Shop",
     "slug": "DeoriaApp",
     "version": "1.0.0",
-    "scheme": "DeoriaApp",
+    "scheme": "deoriaapp",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.vanshtiwa.DeoriaApp"
     },
     "android": {
       "adaptiveIcon": {
@@ -16,14 +17,40 @@
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
-      }
+      },
+      "package": "com.vanshtiwa.DeoriaApp"
     },
     "web": {
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
       "expo-router",
-      "expo-status-bar"
-    ]
+      "expo-status-bar",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 300,
+          "resizeMode": "contain",
+          "backgroundColor": "#E3FDEE"
+        }
+      ],
+      "expo-font",
+      ["expo-image-picker", {
+        "photosPermission": "Choose a profile photo for Mili Shop.",
+        "cameraPermission": false,
+        "microphonePermission": false
+      }]
+    ],
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "ad4bbb08-6114-4ee9-986a-65b78166742b"
+      }
+    }
   }
 }

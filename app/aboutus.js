@@ -24,7 +24,7 @@ const PRIMARY_TEXT = '#7A5A00'
 const PAGE_BG = '#FFFCF2'
 
 // ⚠️ Apni real details yaha daalo
-const APP_NAME = 'DEORIA APP'
+const APP_NAME = 'Mili Shop'
 const APP_TAGLINE = 'Fresh groceries, delivered to your door'
 const APP_VERSION = '1.0.0'
 const SUPPORT_PHONE = '+910000000000'

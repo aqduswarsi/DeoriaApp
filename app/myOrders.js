@@ -6,6 +6,7 @@ import {
   StyleSheet,
   StatusBar,
   FlatList,
+  Alert,
   ScrollView,
   Platform,
   ActivityIndicator,
@@ -14,6 +15,10 @@ import {
 } from 'react-native'
 import { useRouter, useFocusEffect } from 'expo-router'
 import { Ionicons } from '@expo/vector-icons'
+import * as Print from 'expo-print'
+import * as Sharing from 'expo-sharing'
+import { Directory, File } from 'expo-file-system'
+import { billHtml } from '../lib/bill'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 
 // ===== THEME COLORS (same as Home / Login / Signup / Profile) =====
@@ -167,12 +172,41 @@ const DetailRow = ({ icon, label, value, valueColor }) => {
 
 const OrderCard = ({ order }) => {
   const [open, setOpen] = useState(false)
+  const [makingBill, setMakingBill] = useState(false)
 
   const st = statusStyle(order.order_status)
   const pay = getPayInfo(order)
   const cod = isCod(order.payment_method)
   const address = buildAddress(order)
   const items = Array.isArray(order.items) ? order.items : []
+  const exportBill = async save => {
+    if (makingBill) return
+    setMakingBill(true)
+    try {
+      const html = billHtml(order, {
+        address, date: formatDate(order.order_date),
+        method: payMethodLabel(order.payment_method), payment: pay.label,
+      })
+      if (Platform.OS === 'web') return await Print.printAsync({ html })
+      const { uri } = await Print.printToFileAsync({ html })
+      if (save && Platform.OS === 'android') {
+        const folder = await Directory.pickDirectoryAsync()
+        const id = String(order.order_number || order.order_id).replace(/[^a-z0-9_-]/gi, '_')
+        const file = folder.createFile(`Mili-Shop-${id}.pdf`, 'application/pdf')
+        await file.write(await new File(uri).bytes())
+        Alert.alert('Bill saved', file.name)
+      } else if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(uri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: 'Mili Shop bill' })
+      } else {
+        await Print.printAsync({ uri })
+      }
+    } catch (error) {
+      if (!/cancel/i.test(error.message || '')) Alert.alert('Bill', 'Could not export this bill. Please try again.')
+    } finally {
+      setMakingBill(false)
+    }
+  }
+
   const totalQty = items.reduce((sum, it) => sum + Number(it.quantity || 0), 0)
 
   const status = (order.order_status || '').toLowerCase()
@@ -258,6 +292,18 @@ const OrderCard = ({ order }) => {
           <Text style={styles.otpValue}>{order.otp}</Text>
         </View>
       ) : null}
+
+      <View style={{ flexDirection: 'row', justifyContent: 'space-around' }}>
+        {Platform.OS === 'android' && (
+          <TouchableOpacity style={styles.detailsBtn} disabled={makingBill} onPress={() => exportBill(true)}>
+            <Text style={styles.detailsBtnText}>Save PDF</Text>
+          </TouchableOpacity>
+        )}
+        <TouchableOpacity style={styles.detailsBtn} disabled={makingBill} onPress={() => exportBill(false)}>
+          <Ionicons name="receipt-outline" size={18} color={PRIMARY_TEXT} />
+          <Text style={styles.detailsBtnText}>{makingBill ? 'Preparing…' : 'Bill PDF'}</Text>
+        </TouchableOpacity>
+      </View>
 
       {/* Details toggle */}
       <TouchableOpacity
@@ -788,6 +834,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginTop: 14,
     paddingVertical: 10,
+    paddingHorizontal: 10,
     borderRadius: 12,
     backgroundColor: PRIMARY_LIGHT,
   },

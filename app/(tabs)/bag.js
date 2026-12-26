@@ -1,3 +1,6 @@
+import { useStockNotice } from '../../components/StockNotice'
+import { freshProduct } from '../../lib/stock'
+import { useProductPacks } from '../../lib/useProductPacks'
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import {
     StatusBar,
@@ -8,6 +11,7 @@ import {
     TouchableOpacity,
     StyleSheet,
     BackHandler,
+    AppState,
     Keyboard,
     TextInput,
     KeyboardAvoidingView,
@@ -20,6 +24,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import { LinearGradient } from 'expo-linear-gradient'
 import { useRouter, useFocusEffect } from 'expo-router'
 import { WebView } from 'react-native-webview'
+import DeliveryAddress from '../deliveryAddress'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 
 // ===== THEME COLORS =====
@@ -38,11 +43,6 @@ const CHECKOUT_API = `${BASE_URL}/api/users/checkout.php`
 const COUPON_API = 'https://deoriaapi.kkvmarketing.in/api/admin/get_coupon_bycode.php'
 const USER_KEY = 'user'
 const LOGIN_ROUTE = '/'
-
-// ===== SAVED ADDRESS CONFIG =====
-const ADDRESS_LIST_KEY = 'delivery_addresses' // saare saved addresses (array)
-const ADDRESS_DEFAULT_KEY = 'delivery_address' // default address (purana single key)
-const ADDRESS_ROUTE = '/deliveryAddress' // address add / manage page
 
 // Pincode API
 const PINCODE_API = 'https://api.postalpincode.in/pincode'
@@ -66,7 +66,7 @@ const getUserId = async () => {
 const RAZORPAY_ORDERS_API_URL = 'https://api.razorpay.com/v1/orders'
 const RAZORPAY_KEY_ID = process.env.EXPO_PUBLIC_RAZORPAY_KEY_ID
 const RAZORPAY_KEY_SECRET = process.env.EXPO_PUBLIC_RAZORPAY_KEY_SECRET
-const STORE_NAME = 'DEORIA APP'
+const STORE_NAME = 'Mili Shop'
 
 // ===== CART STORAGE =====
 const CART_KEY = 'cart'
@@ -79,7 +79,8 @@ const toBagItem = (s) => {
         id: s.id,
         image: s.image,
         name: s.name,
-        qtyLabel: s.categoryName || '',
+        categoryName: s.categoryName || '',
+        packSize: s.packSize || '',
         price,
         mrp: mrpNum > price ? mrpNum : price,
         offBadge: save > 0 ? `₹${save} Off` : '',
@@ -91,7 +92,8 @@ const toStoredItem = (b) => ({
     id: b.id,
     name: b.name,
     image: b.image,
-    categoryName: b.qtyLabel,
+    categoryName: b.categoryName,
+    packSize: b.packSize,
     price: b.price,
     mrp: b.mrp > b.price ? `₹${b.mrp}` : '',
     qty: b.quantity,
@@ -115,8 +117,7 @@ const base64Encode = (str) => {
 }
 
 // ===== DELIVERY SLOTS =====
-const SLOT_FIRST_HOUR = 7
-const SLOT_LAST_HOUR = 21
+const { availableSlots, isValidSlot } = require('../../lib/slots')
 
 const fmtHour = (h) => {
     const h12 = h % 12 || 12
@@ -149,19 +150,15 @@ const addressToForm = (a) => ({
     zip_code: a?.pincode || '',
 })
 
-const labelEmoji = (label) => {
-    if (label === 'Home') return '🏠'
-    if (label === 'Work') return '💼'
-    return '📍'
-}
-
 const money = (n) => `₹ ${Number(n).toFixed(2).replace(/\.00$/, '')}`
 
-const Bag = () => {
+const Bag = ({ buyItem, onCancel }) => {
     const router = useRouter()
+    const { checkQuantity, stockUnavailable } = useStockNotice()
 
     // ===== Cart =====
-    const [cart, setCart] = useState([])
+    const [cart, setCart] = useState(() => buyItem ? [toBagItem(buyItem)] : [])
+    const displayCart = useProductPacks(cart)
     const [cartLoading, setCartLoading] = useState(true)
     const cartLoaded = useRef(false)
 
@@ -177,6 +174,7 @@ const Bag = () => {
     const [step, setStep] = useState('form')
     const [form, setForm] = useState(EMPTY_FORM)
     const [errors, setErrors] = useState({})
+    const [now, setNow] = useState(Date.now)
     const [slot, setSlot] = useState(null)
     const [order, setOrder] = useState(null)
     const [payError, setPayError] = useState('')
@@ -190,11 +188,7 @@ const Bag = () => {
     const [rootH, setRootH] = useState(0)
     const rootFullH = useRef(0)
 
-    // ===== Saved addresses =====
-    const [addresses, setAddresses] = useState([])
-    const [selectedId, setSelectedId] = useState(null)
-    const [addrLoading, setAddrLoading] = useState(true)
-    const selectedIdRef = useRef(null)
+    const [selectedAddr, setSelectedAddr] = useState(null)
 
     // ===== Pincode auto-fill state =====
     const [pincodeLoading, setPincodeLoading] = useState(false)
@@ -216,82 +210,41 @@ const Bag = () => {
         }
     }, [])
 
-    // ===== Load saved addresses =====
-    const loadAddresses = useCallback(async () => {
-        try {
-            let list = []
-            const raw = await AsyncStorage.getItem(ADDRESS_LIST_KEY)
-            if (raw) {
-                const parsed = JSON.parse(raw)
-                if (Array.isArray(parsed)) list = parsed
-            }
-            // Purana single address mila to use bhi dikha do
-            if (list.length === 0) {
-                const old = await AsyncStorage.getItem(ADDRESS_DEFAULT_KEY)
-                if (old) {
-                    const o = JSON.parse(old)
-                    if (o && o.address) {
-                        list = [{ ...o, id: o.id || 'default', label: o.label || 'Home', isDefault: true }]
-                    }
-                }
-            }
-
-            setAddresses(list)
-
-            // Pehle se selected address hai to wahi, warna default, warna pehla
-            const current = list.find((a) => a.id === selectedIdRef.current)
-            const pick = current || list.find((a) => a.isDefault) || list[0] || null
-
-            if (pick) {
-                selectedIdRef.current = pick.id
-                setSelectedId(pick.id)
-                setForm((prev) => ({ ...prev, ...addressToForm(pick) }))
-            } else {
-                selectedIdRef.current = null
-                setSelectedId(null)
-                setForm((prev) => ({
-                    ...prev,
-                    name: '',
-                    phone: '',
-                    email: '',
-                    address: '',
-                    city: '',
-                    state: '',
-                    zip_code: '',
-                }))
-            }
-            return list
-        } catch (e) {
-            setAddresses([])
-            return []
-        } finally {
-            setAddrLoading(false)
-        }
-    }, [])
-
     useFocusEffect(
         useCallback(() => {
-            loadCart()
-            loadAddresses() // address page se wapas aane par list refresh
-        }, [loadCart, loadAddresses])
+            if (!buyItem) loadCart()
+        }, [loadCart, buyItem])
     )
 
     useEffect(() => {
-        if (!cartLoaded.current) return
+        if (buyItem || !cartLoaded.current) return
         const obj = {}
         cart.forEach((b) => {
             obj[b.id] = toStoredItem(b)
         })
         AsyncStorage.setItem(CART_KEY, JSON.stringify(obj)).catch(() => {})
-    }, [cart])
+    }, [cart, buyItem])
 
     const totalItems = cart.reduce((sum, item) => sum + item.quantity, 0)
 
-    const increaseQty = (id) => {
-        setCart((prev) => prev.map((item) => (item.id === id ? { ...item, quantity: item.quantity + 1 } : item)))
+    const checkingStock = useRef(false)
+    const [verifying, setVerifying] = useState(false)
+    const increaseQty = async (item) => {
+        if (checkingStock.current) return
+        checkingStock.current = true
+        try {
+            const latest = await freshProduct(item)
+            if (!checkQuantity(latest, item.quantity + 1)) return
+            setCart(prev => prev.map(row => row.id === item.id && row.quantity === item.quantity ? { ...row, quantity: row.quantity + 1 } : row))
+        } catch {
+            stockUnavailable()
+        } finally {
+            checkingStock.current = false
+        }
     }
 
     const decreaseQty = (id) => {
+        if (verifying) return
         setCart((prev) =>
             prev
                 .map((item) => (item.id === id ? { ...item, quantity: item.quantity - 1 } : item))
@@ -300,6 +253,7 @@ const Bag = () => {
     }
 
     const clearCart = () => {
+        if (verifying) return
         setCart([])
         removeCoupon()
     }
@@ -398,18 +352,13 @@ const Bag = () => {
 
     /* ================= ADDRESS SELECT ================= */
 
-    const selectAddress = (a) => {
-        selectedIdRef.current = a.id
-        setSelectedId(a.id)
-        setForm((prev) => ({ ...prev, ...addressToForm(a) }))
+    const continueWithAddress = (address) => {
+        Keyboard.dismiss()
+        setSelectedAddr(address)
+        setForm(prev => ({ ...prev, ...addressToForm(address) }))
         setErrors({})
+        setStep('form')
     }
-
-    const goToAddAddress = () => {
-        router.push(ADDRESS_ROUTE)
-    }
-
-    const selectedAddr = addresses.find((a) => a.id === selectedId) || null
 
     /* ================= PINCODE AUTO-FILL ================= */
 
@@ -504,8 +453,25 @@ const Bag = () => {
             router.replace(LOGIN_ROUTE)
             return
         }
-        await loadAddresses() // latest saved addresses lo
-        setStep('form')
+        if (checkingStock.current) return
+        checkingStock.current = true
+        try {
+            setVerifying(true)
+            const latest = await Promise.all(cart.map(freshProduct))
+            if (!latest.every(item => checkQuantity(item, item.quantity))) {
+                if (buyItem) onCancel()
+                return
+            }
+        } catch {
+            stockUnavailable()
+            if (buyItem) onCancel()
+            return
+        } finally {
+            checkingStock.current = false
+            setVerifying(false)
+        }
+        setSelectedAddr(null)
+        setStep('address')
         setPayError('')
         setErrors({})
         setRazorpayOrderId(null)
@@ -513,6 +479,10 @@ const Bag = () => {
         setPincodeError('')
         setCheckoutVisible(true)
     }
+
+    useEffect(() => {
+        if (buyItem) openCheckout().then(() => setCartLoading(false))
+    }, [buyItem])
 
     const setField = (key, value) => {
         setForm((prev) => ({ ...prev, [key]: value }))
@@ -568,6 +538,17 @@ const Bag = () => {
         }
     }
 
+    const checkSlot = (payment = paidInfo) => {
+        if (isValidSlot(slot)) return true
+        setNow(Date.now())
+        setSlot(null)
+        setStep('slot')
+        setPayError(payment
+            ? `Payment received (${payment.paymentId}). Choose a new slot and retry without paying again.`
+            : 'This delivery slot has passed. Please choose a later slot.')
+        return false
+    }
+
     const submitOrder = async (method, paid = null) => {
         setPayError('')
         setPlacingOrder(true)
@@ -595,6 +576,7 @@ const Bag = () => {
                 return
             }
 
+            if (!checkSlot(paid)) return
             const body = {
                 user_id: userId,
                 shipping_address: form.address.trim(),
@@ -602,7 +584,7 @@ const Bag = () => {
                 state: form.state.trim(),
                 pincode: form.zip_code.trim(),
                 phone: form.phone.trim(),
-                delivery_slot: slot !== null ? slotLabel(slot) : '',
+                delivery_slot: slot !== null ? slotLabel(slot.hour) : '',
                 payment_method: method === 'cod' ? 'COD' : 'online',
                 coupon_code: appliedCoupon ? appliedCoupon.code : '',
                 items: cart.map((i) => ({
@@ -634,13 +616,13 @@ const Bag = () => {
                     paymentId: paid ? paid.paymentId : null,
                     rzpOrderId: paid ? paid.rzpOrderId : null,
                     signature: paid ? paid.signature : null,
-                    slotText: d.delivery_slot || (slot !== null ? slotLabel(slot) : null),
+                    slotText: d.delivery_slot || (slot !== null ? slotLabel(slot.hour) : null),
                     otp: d.otp || null,
                     name: form.name.trim(),
                     address: `${form.address.trim()}, ${form.city.trim()}, ${form.state.trim()}, ${form.country.trim()} - ${form.zip_code.trim()}`,
                 })
                 setPaidInfo(null)
-                AsyncStorage.removeItem(CART_KEY).catch(() => {})
+                if (!buyItem) AsyncStorage.removeItem(CART_KEY).catch(() => {})
                 setStep('success')
             } else {
                 fail(json?.message || 'Could not place the order')
@@ -659,13 +641,14 @@ const Bag = () => {
             return
         }
         if (!validate()) return
+        setNow(Date.now())
         setSlot(null)
         setPayError('')
         setStep('slot')
     }
 
     const handleProceedToPay = async () => {
-        if (slot === null) return
+        if (!checkSlot()) return
         if (creatingRazorpayOrder || placingOrder) return
         setPayError('')
         if (form.payment_method === 'cod') {
@@ -674,7 +657,7 @@ const Bag = () => {
             submitOrder('online', paidInfo)
         } else {
             const id = await createRazorpayOrder()
-            if (!id) return
+            if (!id || !checkSlot()) return
             setWebLoading(true)
             setStep('pay')
         }
@@ -728,7 +711,7 @@ const Bag = () => {
                 contact: form.phone.trim(),
             },
             notes: {
-                delivery_slot: slot !== null ? slotLabel(slot) : '',
+                delivery_slot: slot !== null ? slotLabel(slot.hour) : '',
                 address: `${form.address.trim()}, ${form.city.trim()}, ${form.state.trim()}, ${form.country.trim()} - ${form.zip_code.trim()}`,
                 note: form.note.trim(),
                 coupon_code: appliedCoupon ? appliedCoupon.code : '',
@@ -779,7 +762,17 @@ const Bag = () => {
 
     const handleModalBack = () => {
         if (creatingRazorpayOrder || placingOrder) return
-        if (step === 'form') setCheckoutVisible(false)
+        if (step === 'form') setStep('address')
+        else if (step === 'address') {
+            if (buyItem) onCancel()
+            else setCheckoutVisible(false)
+        }
+        else if (step === 'slot' && paidInfo) {
+            Alert.alert('Payment received', `Select a new slot and retry without paying again. If you leave, contact support with payment ID ${paidInfo.paymentId} before placing another order.`, [
+                { text: 'Stay', style: 'cancel' },
+                { text: 'Leave checkout', onPress: () => buyItem ? onCancel() : setCheckoutVisible(false) },
+            ])
+        }
         else if (step === 'slot') setStep('form')
         else if (step === 'pay') setStep('slot')
         else if (step === 'success') handleSuccessDone()
@@ -816,21 +809,34 @@ const Bag = () => {
 
     const scrollKbPad = Platform.OS === 'ios' ? keyboardH : androidKbOffset
 
-    useEffect(() => {
-        if (!checkoutVisible) return undefined
+    useFocusEffect(useCallback(() => {
+        if (!checkoutVisible || step === 'address') return undefined
         const sub = BackHandler.addEventListener('hardwareBackPress', () => {
             handleModalBack()
             return true
         })
         return () => sub.remove()
-    })
+    }))
 
-    const slots = []
-    for (let h = SLOT_FIRST_HOUR; h <= SLOT_LAST_HOUR; h++) {
-        slots.push({ hour: h, available: true })
-    }
-    const anySlotAvailable = slots.some((s) => s.available)
-    const todayText = new Date().toLocaleDateString('en-IN', {
+    useEffect(() => {
+        if (!checkoutVisible || step !== 'slot') return
+        const refresh = () => {
+            const time = Date.now()
+            setNow(previous => Math.floor(previous / 60000) === Math.floor(time / 60000) ? previous : time)
+            setSlot(current => isValidSlot(current, time) ? current : null)
+        }
+        refresh()
+        const timer = setInterval(refresh, 1000)
+        const listener = AppState.addEventListener('change', refresh)
+        return () => {
+            clearInterval(timer)
+            listener.remove()
+        }
+    }, [checkoutVisible, step])
+    const slots = availableSlots(now)
+    const anySlotAvailable = slots.length > 0
+    const todayText = new Date(now).toLocaleDateString('en-IN', {
+        timeZone: 'Asia/Kolkata',
         weekday: 'long',
         day: 'numeric',
         month: 'long',
@@ -874,52 +880,23 @@ const Bag = () => {
         </View>
     )
 
-    // Saved address card (sirf select, edit nahi)
-    const renderAddressCard = (a) => {
-        const active = a.id === selectedId
-        return (
-            <TouchableOpacity
-                key={a.id}
-                activeOpacity={0.85}
-                onPress={() => selectAddress(a)}
-                style={[styles.ckAddrCard, active && styles.ckAddrCardActive]}
-            >
-                <View style={styles.ckAddrTop}>
-                    <View style={styles.ckAddrPill}>
-                        <Text style={styles.ckAddrPillText}>
-                            {labelEmoji(a.label)} {a.label || 'Other'}
-                        </Text>
-                    </View>
-                    {a.isDefault ? (
-                        <View style={styles.ckAddrDefault}>
-                            <Text style={styles.ckAddrDefaultText}>Default</Text>
-                        </View>
-                    ) : null}
-                    <View style={{ flex: 1 }} />
-                    <View style={[styles.ckRadio2, active && styles.ckRadio2Active]}>
-                        {active ? <View style={styles.ckRadioDot} /> : null}
-                    </View>
-                </View>
-
-                <Text style={styles.ckAddrName}>{a.name}</Text>
-                <Text style={styles.ckAddrLine}>📞 +91 {a.phone}</Text>
-                <Text style={styles.ckAddrLine}>🏠 {a.address}</Text>
-                <Text style={styles.ckAddrLine}>
-                    📍 {a.city}, {a.state} - {a.pincode}
-                </Text>
-            </TouchableOpacity>
-        )
-    }
-
     const slotBtnBusy = creatingRazorpayOrder || placingOrder
     const firstError = Object.values(errors).find(Boolean)
-    const sortedAddresses = [...addresses].sort((x, y) => Number(!!y.isDefault) - Number(!!x.isDefault))
+    if (checkoutVisible && step === 'address') {
+        return (
+            <DeliveryAddress
+                initialId={selectedAddr?.id}
+                onContinue={continueWithAddress}
+                onExit={handleModalBack}
+            />
+        )
+    }
     const totalSaving = productDiscount + couponDiscount
 
     return (
         <SafeAreaView
             style={{ flex: 1, backgroundColor: '#FFFFFF' }}
-            edges={['bottom', 'left', 'right']}
+            edges={buyItem ? ['top', 'bottom', 'left', 'right'] : ['bottom', 'left', 'right']}
             onLayout={(e) => {
                 const h = e.nativeEvent.layout.height
                 setRootH(h)
@@ -934,21 +911,21 @@ const Bag = () => {
                 start={{ x: 0, y: 0 }}
                 end={{ x: 0, y: 1 }}
                 style={styles.header}
-                onLayout={(e) => setHeaderH(e.nativeEvent.layout.height)}
+                onLayout={(e) => setHeaderH(e.nativeEvent.layout.y + e.nativeEvent.layout.height)}
             >
-                <TouchableOpacity onPress={() => router.back()} style={styles.backBtn} hitSlop={10}>
+                <TouchableOpacity onPress={() => checkoutVisible ? handleModalBack() : router.back()} style={styles.backBtn} hitSlop={10}>
                     <Text style={styles.backArrow}>←</Text>
                 </TouchableOpacity>
 
                 <View style={styles.headerTitleWrap}>
-                    <Text style={styles.headerTitle}>Review Cart</Text>
+                    <Text style={styles.headerTitle}>{buyItem ? 'Buy Now' : 'Review Cart'}</Text>
                     <Text style={styles.headerSub}>{totalItems} ITEM{totalItems !== 1 ? 'S' : ''}</Text>
                 </View>
 
-                <TouchableOpacity style={styles.clearCartBtn} onPress={clearCart}>
+                {!buyItem && !checkoutVisible && <TouchableOpacity style={styles.clearCartBtn} onPress={clearCart}>
                     <Text style={styles.clearCartText}>Clear Cart</Text>
                     <Text style={styles.cartIcon}>🛒</Text>
-                </TouchableOpacity>
+                </TouchableOpacity>}
             </LinearGradient>
 
             {cartLoading ? (
@@ -969,7 +946,7 @@ const Bag = () => {
                         keyboardShouldPersistTaps="handled"
                         contentContainerStyle={styles.scrollContent}
                     >
-                        {cart.map((item) => (
+                        {displayCart.map((item) => (
                             <View key={item.id} style={styles.cartItemRow}>
                                 <View style={styles.cartImageWrap}>
                                     {item.offBadge ? (
@@ -982,7 +959,7 @@ const Bag = () => {
 
                                 <View style={styles.cartInfoWrap}>
                                     <Text style={styles.cartItemName}>{item.name}</Text>
-                                    <Text style={styles.cartItemQty}>{item.qtyLabel}</Text>
+                                    <Text style={styles.cartItemQty}>{item.packSize || item.categoryName}</Text>
                                 </View>
 
                                 <View style={styles.cartPriceWrap}>
@@ -994,7 +971,7 @@ const Bag = () => {
                                             <Text style={styles.stepperBtnText}>−</Text>
                                         </TouchableOpacity>
                                         <Text style={styles.stepperValue}>{item.quantity}</Text>
-                                        <TouchableOpacity style={styles.stepperBtn} onPress={() => increaseQty(item.id)}>
+                                        <TouchableOpacity style={styles.stepperBtn} onPress={() => increaseQty(item)}>
                                             <Text style={styles.stepperBtnText}>+</Text>
                                         </TouchableOpacity>
                                     </View>
@@ -1100,7 +1077,7 @@ const Bag = () => {
                     </ScrollView>
 
                     <TouchableOpacity style={styles.completeBtn} activeOpacity={0.85} onPress={openCheckout}>
-                        <Text style={styles.completeBtnText}>Checkout</Text>
+                        <Text style={styles.completeBtnText}>{verifying ? 'Checking stock…' : 'Continue to Checkout'}</Text>
                     </TouchableOpacity>
                 </>
             )}
@@ -1112,7 +1089,7 @@ const Bag = () => {
                     {/* ---------- STEP 1: SELECT ADDRESS + PAYMENT ---------- */}
                     {step === 'form' && (
                         <KeyboardAvoidingView style={{ flex: 1 }}>
-                            {renderModalHeader('Delivery Details', 'SELECT YOUR ADDRESS', handleModalBack)}
+                            {renderModalHeader('Payment Method', 'REVIEW DELIVERY DETAILS', handleModalBack)}
 
                             <ScrollView
                                 showsVerticalScrollIndicator={false}
@@ -1121,41 +1098,14 @@ const Bag = () => {
                             >
                                 <Text style={styles.ckLabel}>Delivery Address</Text>
 
-                                {addrLoading ? (
-                                    <View style={styles.ckAddrLoader}>
-                                        <ActivityIndicator size="small" color={PRIMARY_TEXT} />
+                                <TouchableOpacity style={styles.ckAddrCard} onPress={() => setStep('address')}>
+                                    <View style={styles.ckAddrTop}>
+                                        <Text style={[styles.ckAddrName, { flex: 1 }]}>{form.name}</Text>
+                                        <Text style={styles.ckAddMoreText}>Change</Text>
                                     </View>
-                                ) : addresses.length === 0 ? (
-                                    /* ----- Koi address save nahi ----- */
-                                    <View style={styles.ckNoAddr}>
-                                        <View style={styles.ckNoAddrCircle}>
-                                            <Text style={styles.ckNoAddrIcon}>📍</Text>
-                                        </View>
-                                        <Text style={styles.ckNoAddrTitle}>No saved address</Text>
-                                        <Text style={styles.ckNoAddrSub}>
-                                            Add a delivery address to continue with your order.
-                                        </Text>
-                                        <TouchableOpacity
-                                            style={styles.ckNoAddrBtn}
-                                            activeOpacity={0.85}
-                                            onPress={goToAddAddress}
-                                        >
-                                            <Text style={styles.ckNoAddrBtnText}>+ Add Address</Text>
-                                        </TouchableOpacity>
-                                    </View>
-                                ) : (
-                                    <>
-                                        {sortedAddresses.map(renderAddressCard)}
-
-                                        <TouchableOpacity
-                                            style={styles.ckAddMore}
-                                            activeOpacity={0.85}
-                                            onPress={goToAddAddress}
-                                        >
-                                            <Text style={styles.ckAddMoreText}>+ Add / Manage Addresses</Text>
-                                        </TouchableOpacity>
-                                    </>
-                                )}
+                                    <Text style={styles.ckAddrLine}>{form.address}, {form.city}, {form.state} - {form.zip_code}</Text>
+                                    <Text style={styles.ckAddrLine}>+91 {form.phone}</Text>
+                                </TouchableOpacity>
 
                                 {firstError ? (
                                     <View style={styles.ckErrorBanner}>
@@ -1232,24 +1182,22 @@ const Bag = () => {
                                 {anySlotAvailable ? (
                                     <View style={styles.ckSlotGrid}>
                                         {slots.map((s) => {
-                                            const active = slot === s.hour
+                                            const active = slot?.start === s.start
                                             return (
                                                 <TouchableOpacity
                                                     key={s.hour}
-                                                    disabled={!s.available}
+                                                    disabled={slotBtnBusy}
                                                     activeOpacity={0.85}
-                                                    onPress={() => setSlot(s.hour)}
+                                                    onPress={() => setSlot(isValidSlot(s) ? s : null)}
                                                     style={[
                                                         styles.ckSlot,
                                                         active && styles.ckSlotActive,
-                                                        !s.available && styles.ckSlotDisabled,
                                                     ]}
                                                 >
                                                     <Text
                                                         style={[
                                                             styles.ckSlotText,
                                                             active && styles.ckSlotTextActive,
-                                                            !s.available && styles.ckSlotTextDisabled,
                                                         ]}
                                                     >
                                                         {slotLabel(s.hour)}
@@ -1262,7 +1210,7 @@ const Bag = () => {
                                     <View style={styles.ckNoSlot}>
                                         <Text style={styles.ckNoSlotTitle}>No slots left for today</Text>
                                         <Text style={styles.ckNoSlotSub}>
-                                            All of today's slots are over. You can choose Cash on Delivery instead.
+                                            Please check again tomorrow. Delivery slots open from 7 AM.
                                         </Text>
                                     </View>
                                 )}
@@ -1684,7 +1632,6 @@ const styles = StyleSheet.create({
     },
 
     /* ===== Saved address select ===== */
-    ckAddrLoader: { paddingVertical: 28, alignItems: 'center' },
     ckAddrCard: {
         backgroundColor: PRIMARY_SOFT,
         borderWidth: 1.5,
@@ -1693,85 +1640,10 @@ const styles = StyleSheet.create({
         padding: 12,
         marginBottom: 12,
     },
-    ckAddrCardActive: { backgroundColor: PRIMARY_LIGHT, borderColor: PRIMARY },
     ckAddrTop: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
-    ckAddrPill: {
-        backgroundColor: PRIMARY,
-        borderRadius: 12,
-        paddingHorizontal: 10,
-        paddingVertical: 4,
-    },
-    ckAddrPillText: { fontSize: 13.5, fontWeight: '900', color: ON_PRIMARY },
-    ckAddrDefault: {
-        backgroundColor: '#ECFDF3',
-        borderRadius: 10,
-        paddingHorizontal: 8,
-        paddingVertical: 3,
-        marginLeft: 8,
-    },
-    ckAddrDefaultText: { fontSize: 12.5, fontWeight: '900', color: '#1B8E3D' },
-    ckRadio2: {
-        width: 22,
-        height: 22,
-        borderRadius: 11,
-        borderWidth: 2,
-        borderColor: PRIMARY_BORDER,
-        justifyContent: 'center',
-        alignItems: 'center',
-        backgroundColor: '#FFFFFF',
-    },
-    ckRadio2Active: { borderColor: ON_PRIMARY },
     ckAddrName: { fontSize: 17, fontWeight: '900', color: ON_PRIMARY, marginBottom: 4 },
     ckAddrLine: { fontSize: 15, fontWeight: '900', color: ON_PRIMARY_SUB, lineHeight: 22, marginTop: 2 },
-    ckAddMore: {
-        borderWidth: 1.5,
-        borderStyle: 'dashed',
-        borderColor: PRIMARY,
-        backgroundColor: PRIMARY_SOFT,
-        borderRadius: 12,
-        paddingVertical: 13,
-        alignItems: 'center',
-        marginBottom: 6,
-    },
     ckAddMoreText: { fontSize: 15.5, fontWeight: '900', color: PRIMARY_TEXT },
-
-    ckNoAddr: {
-        backgroundColor: PRIMARY_SOFT,
-        borderWidth: 1.5,
-        borderColor: PRIMARY_BORDER,
-        borderRadius: 16,
-        paddingVertical: 26,
-        paddingHorizontal: 18,
-        alignItems: 'center',
-        marginBottom: 8,
-    },
-    ckNoAddrCircle: {
-        width: 70,
-        height: 70,
-        borderRadius: 35,
-        backgroundColor: PRIMARY_LIGHT,
-        justifyContent: 'center',
-        alignItems: 'center',
-        marginBottom: 12,
-    },
-    ckNoAddrIcon: { fontSize: 32 },
-    ckNoAddrTitle: { fontSize: 18, fontWeight: '900', color: ON_PRIMARY },
-    ckNoAddrSub: {
-        fontSize: 15,
-        fontWeight: '900',
-        color: ON_PRIMARY_SUB,
-        textAlign: 'center',
-        lineHeight: 22,
-        marginTop: 6,
-    },
-    ckNoAddrBtn: {
-        backgroundColor: PRIMARY,
-        borderRadius: 14,
-        paddingHorizontal: 28,
-        paddingVertical: 13,
-        marginTop: 16,
-    },
-    ckNoAddrBtnText: { fontSize: 16.5, fontWeight: '900', color: ON_PRIMARY, letterSpacing: 0.3 },
 
     ckPayRow: { flexDirection: 'row', marginTop: 2 },
     ckPayCard: {

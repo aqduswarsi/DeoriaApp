@@ -1,3 +1,7 @@
+import { useStockNotice } from '../../components/StockNotice'
+import { freshProduct } from '../../lib/stock'
+import PackBadge from '../../components/PackBadge'
+import { packLabel } from '../../lib/pack'
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { StatusBar, View, Text, Image, FlatList, TouchableOpacity, StyleSheet, Dimensions, ActivityIndicator } from 'react-native'
@@ -54,6 +58,7 @@ const formatProduct = (p, categoryName) => {
         description: (p.description || '').trim(),
         image: PRODUCT_IMG_PATH + p.image,
         categoryName,
+        packSize: packLabel(p),
         finalPrice,
         price: `₹${finalPrice}`,
         mrp: hasDiscount ? `₹${mrp}` : '',
@@ -64,6 +69,7 @@ const formatProduct = (p, categoryName) => {
 
 const CategoryProducts = () => {
     const router = useRouter()
+    const { checkQuantity, stockUnavailable } = useStockNotice()
     // Params sent from home page: /category/[id]?name=Vegetables
     const { id, name } = useLocalSearchParams()
     const categoryName = (Array.isArray(name) ? name[0] : name) || 'Products'
@@ -132,7 +138,19 @@ const CategoryProducts = () => {
 
     const openProduct = (productId) => router.push(`/product/${productId}`)
     // Add product details + quantity to the cart (saved automatically to AsyncStorage)
-    const addToCart = (item) =>
+    const checkingStock = useRef(false)
+    const addToCart = async (item) => {
+        if (checkingStock.current) return
+        checkingStock.current = true
+        try {
+            const latest = await freshProduct(item)
+            if (!checkQuantity(latest, Number(cart[item.id]?.qty || 0) + 1)) return
+        } catch {
+            stockUnavailable()
+            return
+        } finally {
+            checkingStock.current = false
+        }
         setCart((prev) => {
             const existing = prev[item.id]
             return {
@@ -142,12 +160,14 @@ const CategoryProducts = () => {
                     name: item.name,
                     image: item.image,
                     categoryName: item.categoryName,
+                    packSize: item.packSize,
                     price: item.finalPrice, // selling price (number)
                     mrp: item.mrp,          // MRP text like "₹100" (empty if no discount)
                     qty: existing ? existing.qty + 1 : 1,
                 },
             }
         })
+    }
 
     const removeFromCart = (pid) =>
         setCart((prev) => {
@@ -181,6 +201,7 @@ const CategoryProducts = () => {
                 {/* Info area */}
                 <View style={styles.info}>
                     <Text style={styles.name} numberOfLines={1}>{item.name}</Text>
+                    <PackBadge label={item.packSize} />
                     <Text style={styles.desc} numberOfLines={2}>{item.description}</Text>
 
                     <View style={styles.bottomRow}>

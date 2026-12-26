@@ -159,11 +159,11 @@ const Login = () => {
           <Animated.View style={[styles.heroContent, { opacity: fade }]}>
             <View style={styles.logoOuter}>
               <View style={styles.logoCircle}>
-                <Text style={styles.logoText}>A</Text>
+                <Text style={styles.logoText}>M</Text>
               </View>
             </View>
             <Text style={styles.title}>Welcome Back</Text>
-            <Text style={styles.subtitle}>Login to continue shopping</Text>
+            <Text style={styles.subtitle}>Login to shop at Mili Shop</Text>
           </Animated.View>
         </View>
 

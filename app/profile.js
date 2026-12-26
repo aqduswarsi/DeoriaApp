@@ -3,6 +3,7 @@ import {
   View,
   Text,
   TextInput,
+  Image,
   TouchableOpacity,
   StyleSheet,
   StatusBar,
@@ -17,6 +18,8 @@ import {
 } from 'react-native'
 import { useRouter, useFocusEffect } from 'expo-router'
 import { Ionicons } from '@expo/vector-icons'
+import * as ImagePicker from 'expo-image-picker'
+import { profilePhoto, savePhoto } from '../lib/customer'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 
 // ===== THEME COLORS (same as Home / Login / Signup) =====
@@ -248,6 +251,29 @@ const Profile = () => {
       loadProfile()
     }, [])
   )
+
+  const [photo, setPhoto] = useState(null)
+  const [picking, setPicking] = useState(false)
+  React.useEffect(() => {
+    let active = true
+    setPhoto(null)
+    profilePhoto(user).then(uri => { if (active) setPhoto(uri) }).catch(() => {})
+    return () => { active = false }
+  }, [user?.id])
+
+  const choosePhoto = async () => {
+    setPicking(true)
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 0.7,
+      })
+      if (!result.canceled) setPhoto(await savePhoto(user, result.assets[0].uri))
+    } catch {
+      Alert.alert('Profile photo', 'Could not save the photo. Please try another image.')
+    } finally {
+      setPicking(false)
+    }
+  }
 
   const fullName = user
     ? `${user.first_name || ''} ${user.last_name || ''}`.trim()
@@ -650,11 +676,16 @@ const Profile = () => {
 
           {user ? (
             <View style={styles.heroUser}>
-              <View style={styles.avatarOuter}>
+              <TouchableOpacity style={styles.avatarOuter} accessibilityLabel="Change profile photo"
+                accessibilityRole="button" disabled={picking} onPress={choosePhoto}>
                 <View style={styles.avatar}>
-                  <Text style={styles.avatarText}>{initials}</Text>
+                  {picking ? <ActivityIndicator color={PRIMARY} /> : photo
+                    ? <Image source={{ uri: photo }} style={styles.avatar} />
+                    : <Text style={styles.avatarText}>{initials}</Text>}
                 </View>
-              </View>
+                <Ionicons name="camera" size={21} color={ON_PRIMARY}
+                  style={{ position: 'absolute', bottom: 0, right: 0, backgroundColor: 'white', borderRadius: 16, padding: 5 }} />
+              </TouchableOpacity>
               <Text style={styles.name} numberOfLines={1}>
                 {fullName || 'User'}
               </Text>

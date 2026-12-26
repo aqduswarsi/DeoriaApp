@@ -11,9 +11,12 @@ import {
   ActivityIndicator,
   Alert,
   Keyboard,
+  BackHandler,
 } from 'react-native'
-import { useRouter } from 'expo-router'
+import { useFocusEffect, useRouter } from 'expo-router'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Ionicons } from '@expo/vector-icons'
+import { currentUser, loadAddressesFor, saveAddresses } from '../lib/customer'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 
 // ===== THEME COLORS =====
@@ -31,8 +34,7 @@ const ERROR = '#DC2626'
 const ERROR_BG = '#FEF2F2'
 
 // ===== CONFIG =====
-const LIST_KEY = 'delivery_addresses' // saare addresses (array)
-const DEFAULT_KEY = 'delivery_address' // sirf default address (checkout ke liye easy)
+
 const USER_KEY = 'user'
 const PINCODE_API = 'https://api.postalpincode.in/pincode/'
 const ALLOWED_PINS = ['221705', '221706']
@@ -135,13 +137,24 @@ const InfoLine = ({ icon, text }) =>
     </View>
   ) : null
 
-const AddressCard = ({ item, onEdit, onDelete, onMakeDefault }) => (
-  <View style={[styles.addrCard, item.isDefault && styles.addrCardDefault]}>
+const AddressCard = ({ item, onEdit, onDelete, onMakeDefault, selected, onSelect }) => (
+  <View style={[styles.addrCard, (onSelect ? selected : item.isDefault) && styles.addrCardDefault]}>
+    <TouchableOpacity
+      disabled={!onSelect}
+      accessibilityRole={onSelect ? 'radio' : undefined}
+      accessibilityState={onSelect ? { checked: selected } : undefined}
+      onPress={() => onSelect(item.id)}
+    >
     <View style={styles.addrTop}>
+      {onSelect && (
+        <Ionicons name={selected ? 'radio-button-on' : 'radio-button-off'} size={22}
+          color={selected ? PRIMARY_TEXT : '#908775'} style={{ marginRight: 8 }} />
+      )}
       <View style={styles.labelPill}>
         <Ionicons name={labelIcon(item.label)} size={14} color={ON_PRIMARY} />
         <Text style={styles.labelPillText}>{item.label || 'Other'}</Text>
       </View>
+      <View style={{ flex: 1 }} />
       {item.isDefault ? (
         <View style={styles.defaultTag}>
           <Ionicons name="checkmark-circle" size={13} color={GREEN} />
@@ -159,6 +172,8 @@ const AddressCard = ({ item, onEdit, onDelete, onMakeDefault }) => (
       icon="map-outline"
       text={`${item.city}, ${item.state} - ${item.pincode}`}
     />
+
+    </TouchableOpacity>
 
     <View style={styles.addrActions}>
       {!item.isDefault ? (
@@ -197,12 +212,16 @@ const AddressCard = ({ item, onEdit, onDelete, onMakeDefault }) => (
 /* ================================================================
    Screen
    ================================================================ */
-const DeliveryAddress = () => {
+const DeliveryAddress = ({ onContinue, onExit, initialId } = {}) => {
+  const insets = useSafeAreaInsets()
+  const [chosenId, setChosenId] = useState(initialId)
   const router = useRouter()
 
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [addresses, setAddresses] = useState([])
+  const chosen = addresses.find(a => a.id === chosenId) ||
+    addresses.find(a => a.isDefault) || addresses[0]
   const [mode, setMode] = useState('list') // 'list' | 'form'
   const [editingId, setEditingId] = useState(null)
   const [form, setForm] = useState(EMPTY_FORM)
@@ -228,12 +247,7 @@ const DeliveryAddress = () => {
   }, [])
 
   /* ---------- Storage ---------- */
-  const persist = async (list) => {
-    await AsyncStorage.setItem(LIST_KEY, JSON.stringify(list))
-    const def = list.find((a) => a.isDefault)
-    if (def) await AsyncStorage.setItem(DEFAULT_KEY, JSON.stringify(def))
-    else await AsyncStorage.removeItem(DEFAULT_KEY)
-  }
+  const persist = saveAddresses
 
   const prefillFromUser = async () => {
     try {
@@ -254,19 +268,7 @@ const DeliveryAddress = () => {
     const init = async () => {
       let list = []
       try {
-        const raw = await AsyncStorage.getItem(LIST_KEY)
-        if (raw) {
-          const parsed = JSON.parse(raw)
-          if (Array.isArray(parsed)) list = parsed
-        } else {
-          // Purana single address mila to migrate kar do
-          const old = await AsyncStorage.getItem(DEFAULT_KEY)
-          if (old) {
-            const o = JSON.parse(old)
-            list = [{ ...o, id: String(Date.now()), label: o.label || 'Home', isDefault: true }]
-            await persist(list)
-          }
-        }
+        list = await loadAddressesFor(await currentUser())
       } catch (e) {
         list = []
       }
@@ -317,10 +319,20 @@ const DeliveryAddress = () => {
     setMode('list')
   }
 
-  const onBack = () => {
+  const onBack = React.useCallback(() => {
+    if (saving) return
     if (mode === 'form' && addresses.length > 0) closeForm()
+    else if (onExit) onExit()
     else router.back()
-  }
+  }, [saving, mode, addresses.length, onExit, router])
+
+  useFocusEffect(React.useCallback(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      onBack()
+      return true
+    })
+    return () => sub.remove()
+  }, [onBack]))
 
   /* ---------- Pincode -> city/state ---------- */
   const onPincodeChange = async (text) => {
@@ -369,7 +381,7 @@ const DeliveryAddress = () => {
 
   /* ---------- Save (add / update) ---------- */
   const onSave = async () => {
-    if (pinStatus === 'checking') return
+    if (saving || pinStatus === 'checking') return
     Keyboard.dismiss()
     const e = validate(form)
     setErrors(e)
@@ -407,6 +419,10 @@ const DeliveryAddress = () => {
       }
 
       await persist(list)
+      if (onContinue) {
+        onContinue(list.find(a => a.id === targetId))
+        return
+      }
       setAddresses(list)
       setEditingId(null)
       setMode('list')
@@ -509,6 +525,7 @@ const DeliveryAddress = () => {
           </View>
         ) : (
           <ScrollView
+            key={mode}
             style={{ flex: 1 }}
             contentContainerStyle={[styles.content, { paddingBottom: 60 + kbHeight }]}
             showsVerticalScrollIndicator={false}
@@ -526,6 +543,8 @@ const DeliveryAddress = () => {
                     onEdit={openEdit}
                     onDelete={onDelete}
                     onMakeDefault={onMakeDefault}
+                    selected={chosen?.id === item.id}
+                    onSelect={onContinue ? setChosenId : undefined}
                   />
                 ))}
 
@@ -686,7 +705,7 @@ const DeliveryAddress = () => {
                     <>
                       <Ionicons name="save-outline" size={20} color={ON_PRIMARY} />
                       <Text style={styles.saveBtnText}>
-                        {editingId ? 'UPDATE ADDRESS' : 'SAVE ADDRESS'}
+                        {onContinue ? 'Save & Continue' : editingId ? 'UPDATE ADDRESS' : 'SAVE ADDRESS'}
                       </Text>
                     </>
                   )}
@@ -695,6 +714,7 @@ const DeliveryAddress = () => {
                 {addresses.length > 0 ? (
                   <TouchableOpacity
                     style={styles.cancelBtn}
+                    disabled={saving}
                     onPress={closeForm}
                     activeOpacity={0.8}
                   >
@@ -704,6 +724,18 @@ const DeliveryAddress = () => {
               </View>
             )}
           </ScrollView>
+        )}
+        {!loading && mode === 'list' && chosen && (
+          <View style={[styles.footer, { paddingBottom: Math.max(12, insets.bottom) }]}>
+            <TouchableOpacity
+              accessibilityRole="button"
+              style={styles.saveBtn}
+              onPress={() => onContinue ? onContinue(chosen) : onBack()}
+            >
+              <Text style={styles.saveBtnText}>{onContinue ? 'Continue' : 'Done'}</Text>
+              <Ionicons name={onContinue ? 'arrow-forward' : 'checkmark'} size={20} color={ON_PRIMARY} />
+            </TouchableOpacity>
+          </View>
         )}
       </View>
     </View>
@@ -1050,6 +1082,12 @@ const styles = StyleSheet.create({
     color: ON_PRIMARY,
   },
 
+  footer: {
+    padding: 14,
+    backgroundColor: PAGE_BG,
+    borderTopWidth: 1,
+    borderTopColor: PRIMARY_BORDER,
+  },
   /* Buttons */
   saveBtn: {
     flexDirection: 'row',

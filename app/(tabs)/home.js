@@ -1,9 +1,16 @@
+import { useStockNotice } from '../../components/StockNotice'
+import OutOfStock from '../../components/OutOfStock'
+import { freshProduct } from '../../lib/stock'
+import PackBadge from '../../components/PackBadge'
+import { packIndex, packLabel, withPack } from '../../lib/pack'
 import React, { useState, useRef, useEffect } from 'react'
-import { StatusBar, View, Text, Image, ScrollView, TouchableOpacity, StyleSheet, Dimensions, ActivityIndicator } from 'react-native'
+import { Alert, AppState, BackHandler, Keyboard, StatusBar, View, Text, Image, ScrollView, TouchableOpacity, StyleSheet, Dimensions, ActivityIndicator } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import TopMenu from '../../components/topMenu'
-import { useRouter } from 'expo-router'
-import AsyncStorage from '@react-native-async-storage/async-storage'
+import QuickPurchase, { Quantity } from '../../components/QuickPurchase'
+import { changeSelection, limitFor, refreshSelection } from '../../lib/selection'
+import { useFocusEffect, useRouter } from 'expo-router'
+import { addItemToCart } from '../../lib/cart'
 
 const { width } = Dimensions.get('window')
 
@@ -22,41 +29,6 @@ const CAROUSEL_IMG_PATH = `${BASE_URL}/admin/frontend/slider_images/`
 const DEALS_LIMIT = 10 // Number of products shown in "Deals for the Day"
 const SEARCH_DEBOUNCE_MS = 500 // wait this long after typing stops before calling the search API
 
-// ===== CART STORAGE =====
-// Same key and shape as the product details and category pages:
-// { [productId]: { id, name, image, categoryName, price, mrp, qty } }
-const CART_KEY = 'cart'
-const MAX_QTY = 10 // maximum quantity a user can add for one product
-
-// Reads the cart from AsyncStorage (returns {} if empty or on error)
-const readCart = async () => {
-    try {
-        const saved = await AsyncStorage.getItem(CART_KEY)
-        return saved ? JSON.parse(saved) : {}
-    } catch (e) {
-        return {}
-    }
-}
-
-// Adds `addQty` of a product to the saved cart (total qty never goes above `limit`)
-// item: { id, name, image, categoryName, price, mrp } -> price = selling price (number), mrp = "₹100" text or ''
-const addItemToCart = async (item, addQty, limit) => {
-    const cart = await readCart()
-    const existing = cart[item.id]
-    const newQty = Math.min(limit, (existing ? existing.qty : 0) + addQty)
-    cart[item.id] = {
-        id: item.id,
-        name: item.name,
-        image: item.image,
-        categoryName: item.categoryName,
-        price: item.price,
-        mrp: item.mrp,
-        qty: newQty,
-    }
-    await AsyncStorage.setItem(CART_KEY, JSON.stringify(cart))
-    return newQty
-}
-
 // ===== THEME COLORS =====
 const PRIMARY = '#F8CB46'        // main yellow
 const PRIMARY_LIGHT = '#FFF1BF'  // light yellow badge background
@@ -65,7 +37,6 @@ const PRIMARY_BORDER = '#FFE9A3' // light yellow border
 const ON_PRIMARY = '#1A1A1A'     // text/icon color on top of yellow
 const ON_PRIMARY_SUB = '#5A4300' // subtitle color on top of yellow (dark brown)
 const PRIMARY_TEXT = '#7A5A00'   // text color on light yellow background
-const GREEN = '#1B8E3D'          // ADD button / price accent
 
 // Banner slide size (image on the right side inside each slide)
 const SLIDE_W = width - 24
@@ -94,6 +65,7 @@ const formatProduct = (p, categoryMap = {}) => {
         name: (p.product_name || '').trim(),
         image: PRODUCT_IMG_PATH + p.image,
         categoryName: p.category_name || categoryMap[p.category_id] || '',
+        packSize: packLabel(p),
         stock: Number(p.stock) || 0,
         priceNum: hasDiscount ? sell : mrp, // numeric selling price (used for the cart)
         price: `₹${hasDiscount ? sell : mrp}`,
@@ -104,6 +76,7 @@ const formatProduct = (p, categoryMap = {}) => {
 
 const index = () => {
     const router = useRouter()
+    const { checkQuantity, stockUnavailable, cartLimit } = useStockNotice()
 
     const [activeSlide, setActiveSlide] = useState(0)
     const activeSlideRef = useRef(0)
@@ -124,9 +97,9 @@ const index = () => {
     const [prodLoading, setProdLoading] = useState(true)
     const [prodError, setProdError] = useState('')
 
-    // Id of the product that was just added to the cart (shows a tick for a moment)
-    const [addedId, setAddedId] = useState(null)
-    const addTimer = useRef(null)
+    const [selection, setSelection] = useState(null)
+    const [busy, setBusy] = useState(false)
+    const committing = useRef(false)
 
     // ===== Search (from API) =====
     const [query, setQuery] = useState('')
@@ -172,29 +145,45 @@ const index = () => {
         }
     }
 
-    const fetchProducts = async () => {
+    const requestVersion = useRef(0)
+    const fetchProducts = async (background = false) => {
+        const version = ++requestVersion.current
         try {
-            setProdLoading(true)
+            if (!background) setProdLoading(true)
             setProdError('')
-            const res = await fetch(PRODUCT_API)
+            const res = await fetch(PRODUCT_API, { headers: { 'Cache-Control': 'no-cache' } })
             const json = await res.json()
-            if (json?.success && Array.isArray(json.data)) {
-                setProducts(json.data.map((p) => formatProduct(p)))
-            } else {
-                setProdError('Could not load products')
-            }
-        } catch (e) {
-            setProdError('Network or server error')
+            if (version !== requestVersion.current) return
+            if (!json?.success || !Array.isArray(json.data)) throw new Error('Missing products')
+            const latest = json.data.map(p => formatProduct(p))
+            setProducts(latest)
+            setSelection(current => {
+                if (!current) return null
+                const match = latest.find(p => String(p.id) === String(current.item.id))
+                return match ? refreshSelection(current, match) : null
+            })
+        } catch {
+            if (version === requestVersion.current && !background) setProdError('Network or server error')
         } finally {
-            setProdLoading(false)
+            if (version === requestVersion.current) setProdLoading(false)
         }
     }
 
     useEffect(() => {
         fetchBanners()
         fetchCategories()
-        fetchProducts()
     }, [])
+
+    useFocusEffect(React.useCallback(() => {
+        fetchProducts()
+        const listener = AppState.addEventListener('change', state => {
+            if (state === 'active') fetchProducts(true)
+        })
+        return () => {
+            requestVersion.current++
+            listener.remove()
+        }
+    }, []))
 
     // ===== Search logic =====
     const trimmedQuery = query.trim()
@@ -207,7 +196,8 @@ const index = () => {
     })
 
     // Search results in the shape the cards need
-    const searchResults = searchRaw.map((p) => formatProduct(p, categoryMap))
+    const packs = React.useMemo(() => packIndex(products), [products])
+    const searchResults = searchRaw.map(p => withPack(formatProduct(p, categoryMap), packs))
     // Empty placeholders so the last row of the 3-column grid stays left aligned
     const searchFillers = Array.from({ length: (3 - (searchResults.length % 3)) % 3 })
 
@@ -258,33 +248,105 @@ const index = () => {
         })
     }
 
-    // Add 1 of this product to the saved cart (same logic as the product details page)
-    const handleAddToCart = async (item) => {
-        if (item.stock <= 0) return
+    const checking = useRef(false)
+    const [pendingId, setPendingId] = useState(null)
+    const changeQty = async (item, delta) => {
+        if (committing.current || checking.current) return
+        Keyboard.dismiss()
+        if (delta < 0) {
+            setSelection(current => changeSelection(current, current?.item || item, delta))
+            return
+        }
+        checking.current = true
+        setPendingId(String(item.id))
+        const version = requestVersion.current
         try {
-            const limit = Math.max(1, Math.min(MAX_QTY, item.stock))
-            await addItemToCart(
-                {
-                    id: item.id,
-                    name: item.name,
-                    image: item.image,
-                    categoryName: item.categoryName,
-                    price: item.priceNum,
-                    mrp: item.mrp,
-                },
-                1,
-                limit
-            )
-            setAddedId(item.id)
-            clearTimeout(addTimer.current)
-            addTimer.current = setTimeout(() => setAddedId(null), 1200)
-        } catch (e) {
-            // storage error: nothing is saved, button stays normal
+            const latest = await freshProduct(item)
+            if (version !== requestVersion.current) return
+            const same = selection && String(selection.item.id) === String(item.id)
+            const requested = (same ? selection.qty : 0) + 1
+            setProducts(rows => rows.map(p => String(p.id) === String(item.id) ? { ...p, stock: latest.stock } : p))
+            if (!checkQuantity(latest, requested)) {
+                setSelection(current => refreshSelection(current, latest))
+                return
+            }
+            setSelection(current => changeSelection(current, latest, 1))
+        } catch {
+            if (version === requestVersion.current) stockUnavailable()
+        } finally {
+            checking.current = false
+            setPendingId(null)
         }
     }
 
-    // Clear the timer when the screen unmounts
-    useEffect(() => () => clearTimeout(addTimer.current), [])
+    useFocusEffect(React.useCallback(() => {
+        if (!selection) return
+        const back = BackHandler.addEventListener('hardwareBackPress', () => {
+            if (!committing.current && !checking.current) setSelection(null)
+            return true
+        })
+        return () => back.remove()
+    }, [selection]))
+
+    const confirmCart = async () => {
+        if (!selection || committing.current || checking.current) return
+        committing.current = true
+        setBusy(true)
+        const { item, qty } = selection
+        try {
+            const latest = await freshProduct(item)
+            if (!checkQuantity(latest, qty)) {
+                setSelection(current => refreshSelection(current, latest))
+                return
+            }
+            await addItemToCart({ ...latest, price: item.priceNum }, qty, limitFor(latest))
+            setSelection(null)
+            router.navigate('/(tabs)/bag')
+        } catch (error) {
+            if (error.code === 'CART_LIMIT') {
+                cartLimit(item, error, () => router.navigate('/(tabs)/bag'))
+            } else {
+                Alert.alert('Cart', 'Could not add this product. Please try again.')
+            }
+        } finally {
+            committing.current = false
+            setBusy(false)
+        }
+    }
+
+    const buyNow = () => {
+        if (!selection || committing.current || checking.current) return
+        router.push({ pathname: '/product/[id]', params: {
+            id: String(selection.item.id), quickQty: String(selection.qty),
+        } })
+        setSelection(null)
+    }
+
+    const renderPicker = (item, deal = false) => {
+        if (!limitFor(item)) return <OutOfStock inline={deal} />
+        const pending = pendingId === String(item.id)
+        if (selection && String(selection.item.id) === String(item.id)) {
+            return (
+                <View style={deal ? null : { marginTop: 8 }}>
+                    <Quantity compact item={item} qty={selection.qty} busy={busy || pending} onChange={changeQty} />
+                </View>
+            )
+        }
+        return (
+            <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={'Select quantity for ' + item.name}
+                disabled={busy}
+                style={deal ? styles.addBtn : styles.gridAddBtn}
+                onPress={() => changeQty(item, 1)}
+                hitSlop={4}
+            >
+                <Text style={deal ? styles.addBtnText : styles.gridAddBtnText}>
+                    {pending ? '…' : deal ? '+' : 'ADD +'}
+                </Text>
+            </TouchableOpacity>
+        )
+    }
 
     // Auto-slide the banner every 5 seconds (starts after banners are loaded)
     useEffect(() => {
@@ -318,7 +380,7 @@ const index = () => {
             return (
                 <View style={styles.prodStateBox}>
                     <Text style={styles.catStateText}>{prodError}</Text>
-                    <TouchableOpacity style={styles.retryBtn} onPress={fetchProducts}>
+                    <TouchableOpacity style={styles.retryBtn} onPress={() => fetchProducts()}>
                         <Text style={styles.retryText}>Retry</Text>
                     </TouchableOpacity>
                 </View>
@@ -353,38 +415,14 @@ const index = () => {
 
             <View style={styles.gridInfo}>
                 <Text style={styles.gridName} numberOfLines={2}>{item.name}</Text>
-                <Text style={styles.gridQty} numberOfLines={1}>{item.categoryName}</Text>
+                <PackBadge label={item.packSize} />
 
                 <View style={styles.gridPriceRow}>
                     <Text style={styles.gridPrice}>{item.price}</Text>
                     {item.mrp ? <Text style={styles.gridMrp}>{item.mrp}</Text> : null}
                 </View>
 
-                <TouchableOpacity
-                    style={[
-                        styles.gridAddBtn,
-                        addedId === item.id && styles.gridAddBtnDone,
-                        item.stock <= 0 && styles.gridAddBtnDisabled,
-                    ]}
-                    activeOpacity={0.8}
-                    onPress={() => handleAddToCart(item)}
-                    disabled={item.stock <= 0}
-                >
-                    <Text
-                        style={[
-                            styles.gridAddBtnText,
-                            addedId === item.id && { color: '#FFFFFF' },
-                            item.stock <= 0 && { color: '#8A8A8A' },
-                        ]}
-                    >
-                        {item.stock <= 0 ? 'SOLD OUT' : addedId === item.id ? 'ADDED' : 'ADD'}
-                    </Text>
-                    {item.stock > 0 && (
-                        <Text style={[styles.gridAddBtnPlus, addedId === item.id && { color: '#FFFFFF' }]}>
-                            {addedId === item.id ? '✓' : '+'}
-                        </Text>
-                    )}
-                </TouchableOpacity>
+                {renderPicker(item)}
             </View>
         </TouchableOpacity>
     )
@@ -392,7 +430,7 @@ const index = () => {
     const productState = renderProductState()
 
     return (
-        <SafeAreaView style={{ flex: 1, backgroundColor: '#FFFFFF' }} edges={['bottom', 'left', 'right']}>
+        <SafeAreaView style={{ flex: 1, backgroundColor: '#FFFFFF' }} edges={['left', 'right']}>
             {/* Header is yellow, so the status bar is hidden */}
             <StatusBar hidden={true} />
 
@@ -401,6 +439,7 @@ const index = () => {
             {/* Components included end here*/}
 
             <ScrollView
+                style={{ flex: 1 }}
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
                 keyboardDismissMode="on-drag"
@@ -575,26 +614,13 @@ const index = () => {
                                 )}
                                 <Image source={{ uri: item.image }} style={styles.dealImage} resizeMode="cover" />
                                 <Text style={styles.dealName} numberOfLines={2}>{item.name}</Text>
-                                <Text style={styles.dealQty} numberOfLines={1}>{item.categoryName}</Text>
+                                <PackBadge label={item.packSize} />
                                 <View style={styles.priceRow}>
-                                    <View>
-                                        <Text style={styles.dealPrice}>{item.price}</Text>
-                                        <Text style={styles.dealMrp}>{item.mrp || ' '}</Text>
+                                    <View style={{ flex: 1, marginRight: 3 }}>
+                                        <Text numberOfLines={1} adjustsFontSizeToFit style={styles.dealPrice}>{item.price}</Text>
+                                        <Text numberOfLines={1} adjustsFontSizeToFit style={styles.dealMrp}>{item.mrp || ' '}</Text>
                                     </View>
-                                    <TouchableOpacity
-                                        style={[
-                                            styles.addBtn,
-                                            addedId === item.id && styles.addBtnDone,
-                                            item.stock <= 0 && styles.addBtnDisabled,
-                                        ]}
-                                        activeOpacity={0.8}
-                                        onPress={() => handleAddToCart(item)}
-                                        disabled={item.stock <= 0}
-                                    >
-                                        <Text style={[styles.addBtnText, addedId === item.id && { color: '#FFFFFF' }]}>
-                                            {addedId === item.id ? '✓' : '+'}
-                                        </Text>
-                                    </TouchableOpacity>
+                                    {renderPicker(item, true)}
                                 </View>
                             </TouchableOpacity>
                         ))}
@@ -627,6 +653,10 @@ const index = () => {
                 )}
 
             </ScrollView>
+            {selection && (
+                <QuickPurchase selection={selection} checking={pendingId !== null} busy={busy} onChange={changeQty}
+                    onClose={() => { if (!checking.current) setSelection(null) }} onAdd={confirmCart} onBuy={buyNow} />
+            )}
         </SafeAreaView>
     )
 }
@@ -872,13 +902,6 @@ const styles = StyleSheet.create({
         fontWeight: '800',
         minHeight: 40,
     },
-    dealQty: {
-        fontSize: 13,
-        color: '#777',
-        fontWeight: '700',
-        marginTop: 2,
-        marginBottom: 6,
-    },
     priceRow: {
         flexDirection: 'row',
         justifyContent: 'space-between',
@@ -909,13 +932,6 @@ const styles = StyleSheet.create({
         fontWeight: '900',
         marginTop: -2,
     },
-    addBtnDone: {
-        backgroundColor: GREEN,
-    },
-    addBtnDisabled: {
-        backgroundColor: '#E5E5E5',
-    },
-
     /* ================= PRODUCT GRID STYLES ================= */
     gridHeaderBanner: {
         flexDirection: 'row',
@@ -1021,19 +1037,6 @@ const styles = StyleSheet.create({
         color: '#151515',
         minHeight: 38,
     },
-    gridQty: {
-        fontSize: 13,
-        color: PRIMARY_TEXT,
-        fontWeight: '800',
-        marginTop: 3,
-        backgroundColor: PRIMARY_LIGHT,
-        alignSelf: 'flex-start',
-        paddingHorizontal: 6,
-        paddingVertical: 1,
-        borderRadius: 4,
-        overflow: 'hidden',
-        maxWidth: '100%',
-    },
     gridPriceRow: {
         flexDirection: 'row',
         alignItems: 'center',
@@ -1070,20 +1073,5 @@ const styles = StyleSheet.create({
         fontSize: 14,
         fontWeight: '900',
         letterSpacing: 0.5,
-    },
-    gridAddBtnPlus: {
-        color: GREEN,
-        fontSize: 16,
-        fontWeight: '900',
-        marginLeft: 3,
-    },
-    gridAddBtnDone: {
-        backgroundColor: GREEN,
-        shadowColor: GREEN,
-    },
-    gridAddBtnDisabled: {
-        backgroundColor: '#E5E5E5',
-        shadowOpacity: 0,
-        elevation: 0,
     },
 })

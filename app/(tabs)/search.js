@@ -1,8 +1,14 @@
+import { useStockNotice } from '../../components/StockNotice'
+import OutOfStock from '../../components/OutOfStock'
+import PackBadge from '../../components/PackBadge'
+import { packLabel } from '../../lib/pack'
+import { useProductPacks } from '../../lib/useProductPacks'
 import React, { useState, useEffect, useRef, useCallback } from 'react'
-import { StatusBar, View, Text, Image, ScrollView, TouchableOpacity, TextInput, StyleSheet, Dimensions, ActivityIndicator } from 'react-native'
+import { Alert, StatusBar, View, Text, Image, ScrollView, TouchableOpacity, TextInput, StyleSheet, Dimensions, ActivityIndicator } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { LinearGradient } from 'expo-linear-gradient'
-import { useRouter } from 'expo-router'
+import { addItemToCart } from '../../lib/cart'
+import { useRouter, useLocalSearchParams } from 'expo-router'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 
 const { width } = Dimensions.get('window')
@@ -36,37 +42,74 @@ const mapApiProduct = (p) => {
         id: String(p.id),
         image: `${IMAGE_BASE_URL}${p.image}`,
         name: p.product_name,
-        qty: '',
+        packSize: packLabel(p),
+        stock: Number(p.stock),
+        categoryName: p.category_name || '',
+        priceNum: hasDiscount ? discount : price,
         price: hasDiscount ? formatPrice(discount) : formatPrice(price),
         mrp: hasDiscount ? formatPrice(price) : '',
     }
 }
 
-const ProductCard = ({ item, onPress }) => (
+const ProductCard = ({ item, onPress }) => {
+    const { cartLimit } = useStockNotice()
+    const [added, setAdded] = useState(false)
+    const [busy, setBusy] = useState(false)
+    useEffect(() => {
+        if (!added) return
+        const timer = setTimeout(() => setAdded(false), 1200)
+        return () => clearTimeout(timer)
+    }, [added])
+
+    const add = async () => {
+        if (!Number.isFinite(item.stock) || !Number.isFinite(item.priceNum)) return onPress(item.id)
+        setBusy(true)
+        try {
+            await addItemToCart({ ...item, price: item.priceNum }, 1, Math.min(item.stock, 10))
+            setAdded(true)
+        } catch (error) {
+            if (error.code === 'CART_LIMIT') cartLimit(item, error)
+            else Alert.alert('Cart', 'Could not add this product. Please try again.')
+        } finally {
+            setBusy(false)
+        }
+    }
+    return (
     <TouchableOpacity style={styles.gridCard} activeOpacity={0.85} onPress={() => onPress(item.id)}>
         <View style={styles.gridImageWrap}>
             <Image source={{ uri: item.image }} style={styles.gridImage} resizeMode="cover" />
         </View>
         <View style={styles.gridInfo}>
             <Text style={styles.gridName} numberOfLines={2}>{item.name}</Text>
-            {!!item.qty && <Text style={styles.gridQty}>{item.qty}</Text>}
+            <PackBadge label={item.packSize} />
             <View style={styles.gridPriceRow}>
                 <Text style={styles.gridPrice}>{item.price}</Text>
                 {!!item.mrp && <Text style={styles.gridMrp}>{item.mrp}</Text>}
             </View>
-            <TouchableOpacity style={styles.gridAddBtn} activeOpacity={0.8}>
-                <Text style={styles.gridAddBtnText}>ADD +</Text>
-            </TouchableOpacity>
+            {item.stock <= 0 ? <OutOfStock /> : (
+                <TouchableOpacity style={styles.gridAddBtn} disabled={busy} onPress={add} activeOpacity={0.8}>
+                    <Text style={styles.gridAddBtnText}>{added ? 'Added' : 'ADD +'}</Text>
+                </TouchableOpacity>
+            )}
         </View>
     </TouchableOpacity>
-)
+    )
+}
 
 const Search = () => {
     const router = useRouter()
+    const { term } = useLocalSearchParams()
     const [query, setQuery] = useState('')
+    useEffect(() => {
+        if (typeof term === 'string' && term) {
+            setQuery(term)
+            router.setParams({ term: '' })
+        }
+    }, [term])
     const [recents, setRecents] = useState([])
     const [recentsLoaded, setRecentsLoaded] = useState(false)
-    const [results, setResults] = useState([])
+    const [rawResults, setResults] = useState([])
+    const results = useProductPacks(rawResults)
     const [loading, setLoading] = useState(false)
     const [error, setError] = useState(false)
     const requestId = useRef(0)
@@ -463,18 +506,6 @@ const styles = StyleSheet.create({
         fontWeight: '800',
         color: '#151515',
         minHeight: 30,
-    },
-    gridQty: {
-        fontSize: 10,
-        color: PRIMARY_TEXT,
-        fontWeight: '800',
-        marginTop: 2,
-        backgroundColor: PRIMARY_LIGHT,
-        alignSelf: 'flex-start',
-        paddingHorizontal: 5,
-        paddingVertical: 1,
-        borderRadius: 4,
-        overflow: 'hidden',
     },
     gridPriceRow: {
         flexDirection: 'row',

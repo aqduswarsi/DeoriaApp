@@ -206,7 +206,7 @@ const Offers = () => {
                         <Text style={styles.backArrow}>←</Text>
                     </TouchableOpacity>
                     <View>
-                        <Text style={styles.headerTitle}>RD Click Promotions</Text>
+                        <Text style={styles.headerTitle}>Mili Shop Promotions</Text>
                         <Text style={styles.headerSub}>
                             {loading || error
                                 ? 'Save more on every order 🎉'

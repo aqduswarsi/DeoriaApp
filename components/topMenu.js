@@ -3,16 +3,14 @@ import {
     View,
     Text,
     TextInput,
+    Image,
     TouchableOpacity,
     StyleSheet,
 } from 'react-native'
 import { useRouter, useFocusEffect } from 'expo-router'
 import { LinearGradient } from 'expo-linear-gradient'
 import Ionicons from '@expo/vector-icons/Ionicons'
-import AsyncStorage from '@react-native-async-storage/async-storage'
-
-// ===== STORAGE KEY (same key used by Login / Signup) =====
-const USER_KEY = 'user'
+import { currentUser, loadAddressesFor, profilePhoto } from '../lib/customer'
 
 // ===== THEME COLORS =====
 const TEXT_DARK = '#1A1A1A'
@@ -30,28 +28,27 @@ const TopMenu = ({ query, onChangeQuery }) => {
     const value = query !== undefined ? query : localQuery
     const setValue = onChangeQuery || setLocalQuery
 
-    // City of the logged-in user (read from AsyncStorage)
-    const [city, setCity] = useState('')
+    const [address, setAddress] = useState('')
+    const [photo, setPhoto] = useState(null)
+    const submitSearch = text => {
+        if (onChangeQuery) onChangeQuery(text)
+        else if (text.trim()) router.navigate({ pathname: '/search', params: { term: text.trim() } })
+    }
 
-    // Re-read the saved user every time the screen comes into focus,
-    // so a freshly registered / logged-in user's city shows up right away
-    useFocusEffect(
-        useCallback(() => {
-            let active = true
-            ;(async () => {
-                try {
-                    const raw = await AsyncStorage.getItem(USER_KEY)
-                    const user = raw ? JSON.parse(raw) : null
-                    if (active) setCity(user?.city || '')
-                } catch (_) {
-                    if (active) setCity('')
-                }
-            })()
-            return () => {
-                active = false
-            }
-        }, [])
-    )
+    useFocusEffect(useCallback(() => {
+        let active = true
+        setAddress('')
+        setPhoto(null)
+        currentUser().then(async user => {
+            if (!user) return
+            const list = await loadAddressesFor(user)
+            const a = list.find(item => item.isDefault) || list[0] || user
+            if (active) setAddress([a.address, a.city, a.state, a.pincode].filter(Boolean).join(', '))
+            const uri = await profilePhoto(user)
+            if (active) setPhoto(uri)
+        }).catch(() => {})
+        return () => { active = false }
+    }, []))
 
     return (
         <LinearGradient
@@ -64,14 +61,13 @@ const TopMenu = ({ query, onChangeQuery }) => {
             <View style={styles.headerTop}>
                 <View style={{ flex: 1 }}>
                     <View style={styles.logoWrapper}>
-                        <Text style={styles.logoRD}>RD </Text>
-                        <Text style={styles.logoClick}>CLICK</Text>
+                        <Text style={styles.logoRD}>Mili </Text>
+                        <Text style={styles.logoClick}>Shop</Text>
                     </View>
 
-                    <TouchableOpacity style={styles.locationRow} activeOpacity={0.7}>
-                        <Text style={styles.locationText} numberOfLines={1}>
-                            <Text style={styles.locationBold}>CITY - </Text>
-                            {city || 'Not set'}
+                    <TouchableOpacity style={styles.locationRow} onPress={() => router.push('/deliveryAddress')} activeOpacity={0.7}>
+                        <Text style={styles.locationText}>
+                            {address || 'Add delivery address'}
                         </Text>
                         <Ionicons name="caret-down" size={14} color={TEXT_DARK} />
                     </TouchableOpacity>
@@ -83,7 +79,7 @@ const TopMenu = ({ query, onChangeQuery }) => {
                     activeOpacity={0.8}
                     onPress={() => router.push('/profile')}
                 >
-                    <Ionicons name="person" size={24} color={TEXT_DARK} />
+                    {photo ? <Image source={{ uri: photo }} style={{ width: 46, height: 46, borderRadius: 23 }} /> : <Ionicons name="person" size={24} color={TEXT_DARK} />}
                 </TouchableOpacity>
             </View>
 
@@ -94,20 +90,18 @@ const TopMenu = ({ query, onChangeQuery }) => {
                     style={styles.searchInput}
                     value={value}
                     onChangeText={setValue}
+                    onSubmitEditing={() => submitSearch(value)}
                     placeholder="Search for products, brands and more"
                     placeholderTextColor="#555"
                     returnKeyType="search"
                     autoCorrect={false}
                     autoCapitalize="none"
                 />
-                <View style={styles.searchDivider} />
-                {value.length > 0 ? (
+                {value.length > 0 && (
                     // Clear button (shown only while there is some text)
                     <TouchableOpacity onPress={() => setValue('')} hitSlop={10}>
                         <Ionicons name="close-circle" size={22} color={TEXT_DARK} />
                     </TouchableOpacity>
-                ) : (
-                    <Ionicons name="mic" size={22} color={TEXT_DARK} />
                 )}
             </View>
         </LinearGradient>
@@ -193,12 +187,6 @@ const styles = StyleSheet.create({
         fontSize: 15,
         fontWeight: '600',
         paddingVertical: 0,
-    },
-    searchDivider: {
-        width: 1,
-        height: 24,
-        backgroundColor: '#DDD',
-        marginHorizontal: 12,
     },
 })
 
